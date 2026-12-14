@@ -227,6 +227,44 @@ per OD pair. What happens to the agents with too few paths depends on the
 | `static` (default) | `tll.static.xml` programs baked **into** the cropped `.net.xml`, but only when the number of controlled links matches |
 | `original`         | Keep the actuated programs produced by netconvert                                                                     |
 
+### 4.5b Gap closure (fewer split vehicles)
+
+A rectangle cuts across roads that vehicles use for short detours. A vehicle
+that leaves the crop and comes back is **split**: it becomes two (or more)
+agents whose later entry times are fixed from the LuST reference run, not from
+what happened in the crop. Gap closure grows the rectangle along those
+detours, so the final crop is no longer rectangular.
+
+| Parameter                       | Default | Description                                                                                         |
+| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
+| `--close-gaps-m L`              | `0`     | Add the outside detours of at most `L` metres that split vehicles take between two in-crop segments.  |
+| `--close-gaps-min-support N`    | `1`     | Only add a detour used by at least `N` vehicles.                                                    |
+| `--close-gaps-max-iter`         | `10`    | Added edges can capture new vehicles, so the closure repeats until nothing changes.                  |
+
+Gap closure runs after the first netconvert crop. For every split vehicle
+it takes the edges between two consecutive in-crop segments, adds the short
+ones, and re-runs netconvert on the grown edge set. Each detour joins two kept
+edges, so the crop stays one connected component.
+
+```bash
+python build_lux_crop.py \
+    --geo 6900 7950 5400 6300 --t0 7.75 --t1 8.50 \
+    --network-name luxembourg_gare --close-gaps-m 400 --close-gaps-min-support 5 \
+    --run-sumo
+```
+
+For `luxembourg_gare` (6900-7950 x 5400-6300, 7:45-8:30):
+
+| Crop                                  | Edges | TLS | Agents | Split vehicles | Vehicles with 2+ agents |
+| ------------------------------------- | ----- | --- | ------ | -------------- | ----------------------- |
+| rectangle                             | 281   | 22  | 3433   | 270            | 136                     |
+| `--close-gaps-m 400 --close-gaps-min-support 5` | 306 | 24 | 3314 | 14       | 6                       |
+| `--close-gaps-m 700`                  | 342   | 27  | 3341   | 1              | 0                       |
+
+`metadata.json` records the closure settings and result under
+`crop_shape.gap_closure`, and the number of physical vehicles that are still more than
+one agent in `demand_stats.num_vehicles_with_multiple_agents`.
+
 ### 4.6 URB post-processing
 
 | Parameter           | Default | Description                                              |

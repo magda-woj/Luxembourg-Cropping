@@ -345,6 +345,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--geo", nargs=4, type=float,
                    metavar=("XMIN", "XMAX", "YMIN", "YMAX"),
                    default=list(DEFAULT_GEO))
+
+    # --- Trajectory gap closure (non-rectangular healing) -------------------
+    p.add_argument("--close-gaps-m", type=float, default=0.0,
+                   help="Add the outside detours (up to this many metres) "
+                        "that split vehicles take between two in-crop "
+                        "segments, so they stay one agent. 0 = off.")
+    p.add_argument("--close-gaps-min-support", type=int, default=1,
+                   help="Only close a detour used by at least this many "
+                        "vehicles.")
+    p.add_argument("--close-gaps-max-iter", type=int, default=10)
+
     p.add_argument("--t0", type=float, default=DEFAULT_T0_H)
     p.add_argument("--t1", type=float, default=DEFAULT_T1_H)
     p.add_argument("--preload-hours", type=float, default=1.0)
@@ -599,6 +610,78 @@ def collect_edges_intersecting_window(net_root: ET.Element,
                                    xmin, xmax, ymin, ymax):
             edges.add(eid)
     return edges
+
+
+def compute_edge_lengths(net_root: ET.Element) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for e in net_root.findall("edge"):
+        eid = e.get("id")
+        lane = e.find("lane")
+        if eid and not eid.startswith(":") and lane is not None:
+            out[eid] = float(lane.get("length", 0.0))
+    return out
+
+
+def close_trajectory_gaps(records: List[dict], kept_edges: set,
+                          edge_len: Dict[str, float], *,
+                          max_gap_m: float, min_support: int = 1,
+                          max_iter: int = 10, min_edges: int = 2
+                          ) -> Tuple[set, dict]:
+    """
+    Grow the crop along the short detours that split vehicles take outside it.
+
+    A vehicle is split when its route leaves the crop and comes back, which
+    turns one physical vehicle into several agents. For every such vehicle,
+    the edges between two consecutive in-crop segments form a "gap". Gaps no
+    longer than `max_gap_m` metres and used by at least `min_support`
+    vehicles are added to the crop. Added edges can capture new vehicles
+    (and new gaps), so this repeats until nothing changes or `max_iter`.
+
+    A gap is a continuous piece of a route between two kept edges, so the
+    grown edge set stays one connected component.
+    Returns (added_edges, stats).
+    """
+    def find_gaps(S):
+        gaps: Counter = Counter()
+        n_split = 0
+        for rec in records:
+            segs = [(i, s) for (i, s) in split_with_idx(rec["edges"], S)
+                    if len(s) >= min_edges]
+            if len(segs) < 2:
+                continue
+            n_split += 1
+            for (i1, s1), (i2, _) in zip(segs, segs[1:]):
+                gap = tuple(rec["edges"][i1 + len(s1):i2])
+                if gap and all(e in edge_len for e in gap):
+                    gaps[gap] += 1
+        return gaps, n_split
+
+    S = set(kept_edges)
+    added: set = set()
+    _, split_before = find_gaps(S)
+    iterations = 0
+    for it in range(max_iter):
+        gaps, n_split = find_gaps(S)
+        new: set = set()
+        for gap, n in gaps.items():
+            if n >= min_support and sum(edge_len[e] for e in gap) <= max_gap_m:
+                new.update(gap)
+        new -= S
+        print(f"    iter {it}: {n_split} split vehicles, +{len(new)} edges")
+        if not new:
+            break
+        iterations += 1
+        S |= new
+        added |= new
+    _, split_after = find_gaps(S)
+    return added, {
+        "max_gap_m": max_gap_m,
+        "min_support": min_support,
+        "iterations": iterations,
+        "edges_added": len(added),
+        "split_vehicles_before": split_before,
+        "split_vehicles_after_estimate": split_after,
+    }
 
 
 def compute_edge_free_flow_times(net_root: ET.Element) -> Dict[str, float]:
@@ -1471,7 +1554,8 @@ def write_metadata_json(out_path: str, *,
                         tls_mode: str, sim_preset: str,
                         network_stats: dict, demand_stats: dict,
                         sumo_stats: Optional[dict] = None,
-                        od_filter: Optional[dict] = None) -> None:
+                        od_filter: Optional[dict] = None,
+                        crop_shape: Optional[dict] = None) -> None:
     meta = {
         "name": name,
         "description": description,
@@ -1489,6 +1573,7 @@ def write_metadata_json(out_path: str, *,
             "width_m": geo[1] - geo[0],
             "height_m": geo[3] - geo[2],
         },
+        "crop_shape": crop_shape or {"base": "rectangle"},
         "time_window": {
             "start_hour": t0,
             "end_hour": t1,
@@ -1764,6 +1849,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  output    : {output_dir}")
     print(f"  net name  : {args.network_name}")
     print(f"  geo window: x in [{xmin}, {xmax}]  y in [{ymin}, {ymax}]")
+    if args.close_gaps_m > 0:
+        print(f"  gap close : detours <= {args.close_gaps_m} m, "
+              f"used by >= {args.close_gaps_min_support} vehicle(s)")
     print(f"  time      : [{args.t0}h, {args.t1}h]  (preload {args.preload_hours}h)")
     print(f"  estimator : {args.entry_estimator}")
     print(f"  insertion : {args.outside_insertion}")
@@ -1870,6 +1958,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  final cropped edges: {len(cropped_edge_ids)} "
           f"(dropped vs candidates: {len(edges_in_window - cropped_edge_ids)})")
 
+    gap_closure_stats = None
+    if args.close_gaps_m > 0:
+        print("\nClosing trajectory gaps (split vehicles)...")
+        added, gap_closure_stats = close_trajectory_gaps(
+            demand_records, cropped_edge_ids, compute_edge_lengths(orig_root),
+            max_gap_m=args.close_gaps_m,
+            min_support=args.close_gaps_min_support,
+            max_iter=args.close_gaps_max_iter,
+            min_edges=args.min_edges,
+        )
+        if added:
+            print(f"  re-cropping with {len(added)} added edge(s)...")
+            cropped_net_path = crop_network(src_net, args.network_name,
+                                            output_dir, cropped_edge_ids | added,
+                                            netconvert_bin, temp_work)
+            crop_root = ET.parse(cropped_net_path).getroot()
+            cropped_edge_ids = {e.get("id") for e in crop_root.findall("edge")
+                                if not (e.get("id") or "").startswith(":")}
+            print(f"  final cropped edges: {len(cropped_edge_ids)}")
+        print(f"  split vehicles: {gap_closure_stats['split_vehicles_before']} -> "
+              f"{gap_closure_stats['split_vehicles_after_estimate']}")
+
     if args.tls_mode == "static":
         tll_src = os.path.join(scenario_dir, LUST_TLL_STATIC)
         if os.path.exists(tll_src):
@@ -1952,6 +2062,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         st["segments_kept"] = len(segments)
 
     final_agent_count = len(segments)
+    agents_per_vehicle = Counter(r["orig_id"] for r in segments)
+    n_multi_agent_vehicles = sum(1 for n in agents_per_vehicle.values() if n > 1)
+    print(f"\n  vehicles that are 2+ agents in agents.csv: {n_multi_agent_vehicles} "
+          f"({sum(n - 1 for n in agents_per_vehicle.values() if n > 1)} extra agents)")
 
     # --- Export URB files ---------------------------------------------------
     print("\nExporting route files...")
@@ -2109,12 +2223,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "num_agents": n_agents,
                 "num_background_humans": len(background_segs) if args.filter_mode == "clustered" else 0,
                 "num_split_vehicles": st["split_vehicles"],
+                "num_vehicles_with_multiple_agents": n_multi_agent_vehicles,
                 "num_from_outside": st["from_outside"],
                 "num_bus_segments": n_bus_segments,
                 "filter_mode": args.filter_mode,
             },
             od_filter=od_filter_stats,
             sumo_stats=sumo_stats,
+            crop_shape={
+                "base": "rectangle",
+                **({"gap_closure": gap_closure_stats} if gap_closure_stats else {}),
+            },
         )
         print(f"  wrote metadata.json")
 
